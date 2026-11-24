@@ -117,3 +117,22 @@ test('ask data: batches list their kids, parents are kept apart, and skill statu
   assert.match(text, /Parents \(parent\|their kids\):\nMeena Shah\|Riya Shah/);
   assert.doesNotMatch(text.split('Students, the kids')[1].split('\n\n')[0], /Meena/);   // no parents in the kids list
 });
+
+test('one chat reply splits into notes, attendance and tasks, keeping only real people', async () => {
+  const { splitReply, shortCodes } = await import('../functions/_lib/ai.js');
+  const students = [{ id: 'A', first_name: 'Riya' }, { id: 'B', first_name: 'Dev' }], coaches = [{ id: 'C', name: 'Meena' }];
+  const snap = { st: shortCodes('s', students), kc: shortCodes('k', [{ id: 'K' }]), bc: shortCodes('b', [{ id: 'BAT' }]), cc: shortCodes('c', coaches), demoCodes: shortCodes('d', [{ id: 'D' }]),
+    rosters: new Map([['BAT', new Set(['A', 'B'])]]), students, skills: [{ id: 'K' }], coaches };
+  const r = splitReply({ answer: ' Done. ', unclear: [], actions: [
+    { type: 'skill', student: 's1', skill: 'k1', status: 'mastered', heard: 'riya got it' },
+    { type: 'attendance', batch: 'b1', date: 'Friday', rest: 'present', marks: [{ kind: 'student', id: 's2', status: 'absent' }, { kind: 'coach', id: 'c1', status: 'present' }, { kind: 'student', id: 's9', status: 'late' }] },
+    { type: 'attendance', batch: 'b7', rest: 'present', marks: [] },          // no such batch
+    { type: 'announcement', title: 'No class Monday', body: '' }
+  ] }, snap, [], '2026-11-23');
+  assert.equal(r.answer, 'Done.');
+  assert.deepEqual(r.actions.map(a => [a.type, a.student, a.skill, a.status]), [['skill', 'A', 'K', 'mastered']]);
+  assert.equal(r.attendance.length, 1);
+  assert.deepEqual(r.attendance[0], { batch_id: 'BAT', date: '2026-11-23', rest: 'present', marks: [{ kind: 'student', id: 'B', status: 'absent', heard: '' }, { kind: 'coach', id: 'C', status: 'present', heard: '' }] });
+  assert.ok(r.unclear.some(u => /no student/.test(u)));                    // the made-up kid is reported, not marked
+  assert.deepEqual(r.tasks, [{ type: 'announcement', title: 'No class Monday', body: '' }]);
+});

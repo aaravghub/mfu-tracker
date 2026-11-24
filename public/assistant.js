@@ -1,181 +1,222 @@
-/* MFU coach assistant: talk (with pause and resume), type or paste class notes; a free AI model turns them into
-   skill updates, counts (dasrang, climbs, push-ups...) and notes; the coach checks the list and saves only what is right.
-   Loaded after features.js (uses window.mfuMetrics and window.MFU_parsePlain, plus api, esc, toast, hero, nameOf, todayStr, PAGES, state, $). */
+/* MFU coach assistant: one conversation. Ask anything about the tracker, say what happened in class, take attendance,
+   post an announcement or schedule a demo practice; follow-up questions use what was said before. Every change it
+   prepares is shown to check and edit, and nothing saves until the coach taps Save.
+   Voice: the recording goes to Gemini with every student and skill name, so names come out spelled as in the tracker;
+   the browser's own speech-to-text shows the words live where it can.
+   Loaded after features.js (uses window.mfuMetrics and window.MFU_parsePlain, plus api, esc, toast, hero, nameOf, todayStr, fmtShort, fmtTime, PAGES, state, titles, $, $$). */
 (() => {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const ANDROID = /android/i.test(navigator.userAgent); // Android cannot listen twice at once: record only, no live words
   const TIMED = new Set(['dasrang_1min', 'rope_climb_1min', 'pole_climb_1min', 'sadhi_adhi_1min']); // saved as timed sets, which also update fitness
-  const SL = { learning: 'Learning', mastered: 'Completed' };
+  const SL = { learning: 'Learning', mastered: 'Completed' }, STAT = ['present', 'late', 'absent', 'excused'];
+  const MAX_SECONDS = 180;
+  const model = r => r.model ? esc(r.model.split('/').slice(1).join('/')) : '';
+
+  // Recording -> 16 kHz mono WAV, base64 (Gemini reads WAV; browsers record WebM or MP4).
+  async function toWav(blob) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer()); ctx.close();
+    const rate = 16000, off = new OfflineAudioContext(1, Math.max(1, Math.ceil(buf.duration * rate)), rate), src = off.createBufferSource();
+    src.buffer = buf; src.connect(off.destination); src.start();
+    const pcm = (await off.startRendering()).getChannelData(0), v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+    const tag = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    tag(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); tag(8, 'WAVE'); tag(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); tag(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+    pcm.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 0x7fff, true));
+    const bytes = new Uint8Array(v.buffer); let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
 
   PAGES.assistant = async () => {
-    const [students, skills] = await Promise.all([api('students'), api('skills?include=general')]);
-    const S = new Map(students.map(s => [s.id, s])), K = new Map(skills.map(s => [s.id, s]));
+    const [students, skills, batches] = await Promise.all([api('students'), api('skills?include=general'), api('batches')]);
+    const S = new Map(students.map(s => [s.id, s])), K = new Map(skills.map(s => [s.id, s])), B = new Map(batches.map(b => [b.id, b]));
     const metrics = window.mfuMetrics(), metricName = k => metrics.find(m => m[0] === k)?.[1] || k;
-    const A = state.asst ||= { text: '', lang: 'en-IN', mode: 'notes', batch: '', date: todayStr() };
-    const att = A.mode === 'attendance', ask = A.mode === 'ask';
-    const batches = att ? (await api('batches')).filter(b => b.active !== 0) : [];
-    if (att && !batches.some(b => b.id === A.batch)) A.batch = batches[0]?.id || '';
-    $('#content').innerHTML = hero('Coach assistant', ask ? 'Ask about anything in the tracker: students, classes, attendance, skills, fitness, events, demos. It can also post an announcement or schedule a demo practice once you confirm.' : 'Talk, type or paste what happened in class. Pause whenever you like. You check everything before it saves.') +
-      `<div class="seg" id="amode"><button type="button" data-mode="notes" class="${att || ask ? '' : 'active'}">Class notes</button><button type="button" data-mode="attendance" class="${att ? 'active' : ''}">Attendance</button><button type="button" data-mode="ask" class="${ask ? 'active' : ''}">Ask anything</button></div>
-      <section class="card">
-        ${att ? `<div class="att-bar asst-att"><label>Batch<select id="abatch">${batches.map(b => `<option value="${esc(b.id)}" ${b.id === A.batch ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label><label>Date<input type="date" id="adate" value="${esc(A.date)}"></label></div>` : ''}
-        <div class="asst-bar">
-          ${SR ? `<button type="button" class="btn" id="mic">Start talking</button><span class="asst-live" id="live" hidden><i></i>Listening</span>
-          <label class="asst-lang">Accent<select id="lang"><option value="en-IN">English (India)</option><option value="en-US">English (US)</option></select></label>` : '<p class="muted">Voice input needs Chrome, Edge or Safari. You can still type or paste.</p>'}
-        </div>
-        <textarea id="atext" rows="${ask ? 3 : 9}" placeholder="${ask ? 'e.g. Who has missed the most classes this month? Who is close to pole level 3? Tell the Diwali demo kids practice is Friday at 5 at Edison.' : att ? 'e.g. Everyone is here except Riya and Dev. Anika came late. Kabir is sick. Coach Meena was here.' : 'e.g. Riya did 32 dasrang and is working on ulti bagli tedhi. Dev completed pole level 2 dive. Anika needs to work on her grip.'}">${esc(A.text)}</textarea>
-        <p class="muted asst-interim" id="interim"></p>
-        <div class="modal-actions"><button type="button" class="btn secondary" id="aclear">Clear</button><button type="button" class="btn" id="areview">${ask ? 'Ask' : 'Review changes'}</button></div>
-      </section><div id="aresult"></div>`;
-    const box = $('#atext');
+    const A = state.asst ||= { chat: [], text: '' };
+    if (!Array.isArray(A.chat)) A.chat = []; // older saved state from the menu version
+    $('#content').innerHTML = hero('Coach assistant', 'Ask about anything in the tracker, tell it what happened in class, or take attendance. Talk or type, and ask follow-up questions. Nothing saves until you check it.', '<button type="button" class="btn secondary" id="anew">New conversation</button>') +
+      `<section class="card asst-chat"><div class="chat-log asst-log" id="alog" aria-live="polite"></div>
+        <form id="aform" class="asst-compose">
+          <textarea id="atext" rows="2" placeholder="Ask a question, or say what happened in class" aria-label="Message">${esc(A.text)}</textarea>
+          <div class="asst-tools"><button type="button" class="btn secondary" id="mic">Talk</button><span class="asst-live" id="live" hidden><i></i><span id="livetxt">Listening</span></span><button class="btn" id="asend">Send</button></div>
+          <p class="muted asst-interim" id="interim"></p>
+        </form></section>`;
+    const log = $('#alog'), box = $('#atext');
     box.oninput = () => { A.text = box.value; };
-    $('#aclear').onclick = () => { box.value = A.text = ''; $('#aresult').innerHTML = ''; };
-    $$('#amode button').forEach(b => b.onclick = () => { if (b.dataset.mode !== A.mode) { A.mode = b.dataset.mode; A.text = ''; show('assistant'); } });
-    if (att) { $('#abatch').onchange = e => { A.batch = e.target.value; }; $('#adate').onchange = e => { A.date = e.target.value; }; }
+    box.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#aform').requestSubmit(); } };
+    $('#anew').onclick = () => { A.chat = []; A.text = ''; show('assistant'); };
 
-    /* ---- voice: Start / Pause / Resume. Browsers stop listening after a silence, so it restarts until paused. ---- */
-    if (SR) {
-      const rec = new SR(); let on = false, lastFinal = '';
-      rec.continuous = true; rec.interimResults = true;
-      $('#lang').value = A.lang; $('#lang').onchange = e => { A.lang = e.target.value; };
-      const set = v => { on = v; $('#mic').textContent = v ? 'Pause' : box.value.trim() ? 'Resume talking' : 'Start talking'; $('#live').hidden = !v; if (!v) $('#interim').textContent = ''; };
-      rec.onresult = e => {
-        if (state.page !== 'assistant') return rec.abort();
-        let interim = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          const t = e.results[i][0].transcript.trim();
-          if (!e.results[i].isFinal) { interim += t + ' '; continue; }
-          if (!t || t === lastFinal) continue; // Android sometimes repeats a final phrase
-          lastFinal = t;
-          box.value = (box.value.trim() ? box.value.trimEnd() + ' ' : '') + t + (/[.!?]$/.test(t) ? '' : '.');
-          A.text = box.value;
-        }
-        $('#interim').textContent = interim;
-      };
-      rec.onend = () => { if (on && state.page === 'assistant') try { rec.start(); } catch { set(false); } };
-      rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { set(false); toast('Allow the microphone for this site to talk.'); } };
-      $('#mic').onclick = () => { if (on) { set(false); rec.stop(); } else { rec.lang = A.lang; set(true); try { rec.start(); } catch { /* already running */ } } };
+    /* ---- the conversation ---- */
+    const EXAMPLES = ['Who in the Monday batch has not started Ulti Bagli Tedhi?', 'Riya did 32 dasrang and got Sadhi Adhi. Dev is working on his grip.', 'Monday batch today: everyone here except Kabir, Anika came late.', 'Tell the Diwali demo kids practice is Friday at 5 at Edison.'];
+    const paint = () => {
+      log.innerHTML = A.chat.length ? A.chat.map((m, i) => m.role === 'user' ? `<div class="bubble me">${esc(m.content)}</div>` : `<div class="bubble asst-reply" data-turn="${i}"></div>`).join('')
+        : `<div class="asst-empty"><p class="muted">Try asking:</p>${EXAMPLES.map(x => `<button type="button" class="link-btn asst-ex">${esc(x)}</button>`).join('')}</div>`;
+      $$('.asst-ex').forEach(b => b.onclick = () => { box.value = A.text = b.textContent; box.focus(); });
+      A.chat.forEach((m, i) => m.role === 'assistant' && reply(log.querySelector(`[data-turn="${i}"]`), m));
+      if (A.chat.length) $('#aform').scrollIntoView({ block: 'end', behavior: 'smooth' }); // the newest answer sits just above the box
+    };
+    // What the next request remembers of an answer: its words, plus what it prepared.
+    const memory = m => [m.content, m.result?.actions?.length ? `(Prepared ${m.result.actions.length} class-note change${m.result.actions.length === 1 ? '' : 's'} for the coach to check.)` : '',
+      ...(m.result?.attendance || []).map(a => `(Prepared attendance for ${B.get(a.batch_id)?.name || 'a batch'} on ${a.date}.)`)].filter(Boolean).join(' ');
+
+    $('#aform').onsubmit = async e => {
+      e.preventDefault();
+      if (rec.on) await rec.stop(); // finish writing down what was said first
+      const text = box.value.trim(); if (!text) return toast('Say or type something first');
+      A.chat.push({ role: 'user', content: text }); box.value = A.text = '';
+      const waiting = { role: 'assistant', content: '', pending: true }; A.chat.push(waiting); paint();
+      const btn = $('#asend'); btn.disabled = true;
+      const t0 = Date.now(), tick = setInterval(() => { const el = log.querySelector('.asst-wait'); if (el) el.textContent = `Thinking… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
+      try {
+        const messages = A.chat.filter(m => !m.pending && !m.error).map(m => ({ role: m.role, content: m.role === 'user' ? m.content : memory(m) }));
+        const r = await api('assistant', { method: 'POST', body: JSON.stringify({ messages, metrics, today: todayStr() }), signal: AbortSignal.timeout(28000) });
+        Object.assign(waiting, { content: r.answer || 'Here is what I prepared.', result: r, pending: false });
+      } catch (err) {
+        // No AI key or every free model busy: the keyword matcher still finds skill updates in class notes.
+        const { changes } = window.MFU_parsePlain(text, students, skills);
+        const msg = err.name === 'TimeoutError' || err.name === 'AbortError' ? 'The AI took too long.' : err.message;
+        Object.assign(waiting, changes.length
+          ? { content: msg + ' I matched the skills by keywords instead; check them below.', result: { actions: changes.map(c => ({ type: 'skill', student: c.student.id, skill: c.skill.id, status: c.status === 'mastered' ? 'mastered' : 'learning', heard: '' })), attendance: [], tasks: [], unclear: [] }, pending: false }
+          : { content: msg + ' Try again, or say a bit less at once.', error: true, pending: false });
+      } finally { clearInterval(tick); btn.disabled = false; paint(); box.focus(); }
+    };
+
+    // One answer: its text, then a card for each kind of change it prepared.
+    function reply(el, m) {
+      if (m.pending) { el.innerHTML = '<span class="muted asst-wait">Thinking…</span>'; return; }
+      const r = m.result || {};
+      el.innerHTML = `<p class="asst-answer">${esc(m.content)}</p>` +
+        (r.actions?.length ? '<div class="asst-card" data-notes></div>' : '') +
+        (r.attendance || []).map((_, i) => `<div class="asst-card" data-att="${i}"></div>`).join('') +
+        (r.tasks || []).map((_, i) => `<div class="asst-card" data-task="${i}"></div>`).join('') +
+        (r.unclear?.length ? `<div class="notice warn-n"><b>Not sure about</b><ul>${r.unclear.map(u => `<li>${esc(u)}</li>`).join('')}</ul></div>` : '') +
+        (r.model ? `<small class="muted">${model(r)}</small>` : '');
+      if (r.actions?.length) notesCard(el.querySelector('[data-notes]'), r);
+      (r.attendance || []).forEach((a, i) => attCard(el.querySelector(`[data-att="${i}"]`), a));
+      (r.tasks || []).forEach((t, i) => taskCard(el.querySelector(`[data-task="${i}"]`), t));
     }
 
-    /* ---- review: the AI proposes, the coach confirms ---- */
-    // The answer, plus anything the assistant prepared; nothing happens until the coach taps the button.
-    const answer = r => {
-      $('#aresult').innerHTML = `<section class="card section-gap"><h3>Answer</h3><p style="white-space:pre-line">${esc(r.answer)}</p>
-        ${r.actions.map((a, i) => `<div class="note"><div class="note-head"><b>${a.type === 'practice' ? 'Schedule a practice' : 'Post an announcement'}</b><small class="muted">${a.type === 'practice' ? esc(fmtShort(a.date)) + (a.start_time ? ' · ' + esc(fmtTime(a.start_time)) : '') + (a.location ? ' · ' + esc(a.location) : '') : esc(a.title)}</small></div>
-          ${a.type === 'practice' ? (a.notes ? `<p>${esc(a.notes)}</p>` : '') + '<p class="muted">Emails the kids in the demo and their families, shows in their announcements and posts in the demo chat.</p>' : `<p style="white-space:pre-line">${esc(a.body)}</p><p class="muted">Shows to all parents. No email is sent.</p>`}
-          <div class="card-actions"><button type="button" class="btn small" data-do="${i}">${a.type === 'practice' ? 'Schedule it' : 'Post it'}</button></div></div>`).join('')}
-        ${r.model ? `<small class="muted">${esc(r.model.split('/').slice(1).join('/'))} · check anything important on its own page.</small>` : ''}</section>`;
-      $$('[data-do]').forEach(b => b.onclick = async () => {
-        const a = r.actions[+b.dataset.do]; b.disabled = true;
-        try {
-          if (a.type === 'practice') { const x = await api('demos/' + a.demo_id + '/practice', { method: 'POST', body: JSON.stringify(a) }); toast(x.skipped ? 'Practice posted. Email is not connected.' : `Practice posted · ${x.emailed} emailed`); }
-          else { await api('announcements', { method: 'POST', body: JSON.stringify({ title: a.title, body: a.body, audience: 'parents' }) }); toast('Announcement posted'); }
-          b.textContent = 'Done';
-        } catch (e) { toast(e.message); b.disabled = false; }
-      });
-    };
-    $('#areview').onclick = async () => {
-      const text = box.value.trim(); if (!text) return toast('Say or type something first');
-      $('#mic') && $('#mic').textContent === 'Pause' && $('#mic').click();
-      const btn = $('#areview'); btn.disabled = true; $('#aresult').innerHTML = '<section class="card section-gap"><p class="muted" id="await">Reading it…</p></section>';
-      // The server gives the AI about 20 seconds; the page gives up at 25 so it never spins forever.
-      const t0 = Date.now(), tick = setInterval(() => { const el = $('#await'); if (el) el.textContent = `Reading it… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
-      const ask = body => api('assistant', { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(25000) })
-        .catch(e => { throw e.name === 'TimeoutError' || e.name === 'AbortError' ? Error('The AI took too long. Try again, or say a bit less at once.') : e; })
-        .finally(() => clearInterval(tick));
-      if (A.mode === 'ask') {
-        try { answer(await ask({ mode: 'ask', text })); }
-        catch (e) { $('#aresult').innerHTML = `<section class="card section-gap"><p class="error">${esc(e.message)}</p></section>`; }
-        finally { btn.disabled = false; }
-        return;
-      }
-      if (att) {
-        try { await reviewAttendance(await ask({ mode: 'attendance', text, batch_id: A.batch })); }
-        catch (e) { $('#aresult').innerHTML = `<section class="card section-gap"><p class="error">${esc(e.message)}</p><p class="muted">You can still take attendance on the Attendance page.</p></section>`; }
-        finally { btn.disabled = false; }
-        return;
-      }
-      let r;
-      try { r = await ask({ text, metrics }); }
-      catch (e) {
-        // No AI key yet or every free model busy: fall back to the keyword matcher (skills only).
-        const { changes, notes } = window.MFU_parsePlain(text, students, skills);
-        r = { actions: changes.map(c => ({ type: 'skill', student: c.student.id, skill: c.skill.id, status: c.status === 'mastered' ? 'mastered' : 'learning', heard: '' })), unclear: [e.message + ' Used keyword matching instead (skills only).', ...notes] };
-      } finally { btn.disabled = false; }
-      draw(r);
-    };
-
-    const line = (a, i) => {
-      const who = esc(nameOf(S.get(a.student)));
-      const what = a.type === 'skill' ? `<select data-k="status" data-i="${i}">${Object.entries(SL).map(([k, v]) => `<option value="${k}" ${k === a.status ? 'selected' : ''}>${v}</option>`).join('')}</select> <b>${esc(K.get(a.skill)?.name || '')}</b> <span class="muted">${esc(K.get(a.skill)?.apparatus || '')}</span>`
-        : a.type === 'count' ? `<b>${esc(metricName(a.metric))}</b> <input type="number" min="0" max="1000" step="any" value="${a.value}" data-k="value" data-i="${i}" class="asst-num" aria-label="Count">`
-        : `Note: <input value="${esc(a.worked_on)}" data-k="worked_on" data-i="${i}" aria-label="Worked on">${a.next_steps ? ` Next: <input value="${esc(a.next_steps)}" data-k="next_steps" data-i="${i}" aria-label="Next steps">` : ''}`;
-      return `<label class="pick asst-item ${a.doubt ? 'doubt' : ''}"><input type="checkbox" data-pick="${i}" ${a.doubt ? '' : 'checked'}><span><span class="asst-what"><b>${who}</b> · ${what}</span>${a.heard ? `<small>“${esc(a.heard)}”</small>` : ''}${a.doubt ? `<small class="asst-doubt">Double-check: ${esc(a.doubt)}</small>` : ''}</span></label>`;
-    };
-    const draw = r => {
+    /* ---- class notes: skills, counts and notes, each ticked and editable ---- */
+    function notesCard(el, r) {
       const acts = r.actions;
-      $('#aresult').innerHTML = `<section class="card section-gap"><div class="att-head"><div><h3>Check before saving</h3><small class="muted">${acts.length ? 'Untick anything that is wrong, or fix it here. Items the double-check doubted start unticked.' : 'Nothing to save yet.'}${r.model ? ' · ' + esc(r.model.split('/').slice(1).join('/')) : ''}</small></div></div>
-        ${acts.length ? `<div class="asst-list">${acts.map(line).join('')}</div>` : ''}
-        ${r.unclear?.length ? `<div class="notice warn-n section-gap-sm"><b>Not sure about</b><ul>${r.unclear.map(u => `<li>${esc(u)}</li>`).join('')}</ul></div>` : ''}
-        ${acts.length ? '<div class="modal-actions"><button type="button" class="btn" id="asave">Save checked changes</button></div>' : ''}</section>`;
-      $$('#aresult [data-k]').forEach(el => el.onchange = () => { const a = acts[+el.dataset.i]; a[el.dataset.k] = el.dataset.k === 'value' ? Number(el.value) : el.value; });
-      $('#asave') && ($('#asave').onclick = () => save(acts.filter((_, i) => $(`[data-pick="${i}"]`).checked)));
-    };
-
-    /* ---- attendance review: the whole roster with the AI's marks filled in; drop-ins added ---- */
-    const reviewAttendance = async r => {
-      const [now, staff] = await Promise.all([api('attendance?batch_id=' + encodeURIComponent(A.batch) + '&date=' + A.date), api('coaches')]);
-      const mark = (kind, id) => r.marks.find(m => m.kind === kind && m.id === id);
-      // A doubted mark is not applied: the row keeps what was saved before and shows the AI's guess.
-      const row = (kind, id, nm, saved, drop) => { const m = mark(kind, id), guess = m && !m.doubt ? m.status : r.rest && !drop && !m ? r.rest : saved || ''; return { kind, id, name: nm, status: guess, drop, heard: m?.heard || '', doubt: m?.doubt ? `${m.doubt} (AI said ${m.status})` : '', changed: guess !== (saved || '') }; };
-      const rows = [
-        ...now.students.map(s => row('student', s.student_id, s.first_name + ' ' + s.last_name, s.status, s.drop_in)),
-        ...r.marks.filter(m => m.kind === 'student' && !now.students.some(s => s.student_id === m.id)).map(m => row('student', m.id, nameOf(S.get(m.id) || {}), '', true)),
-        ...now.coaches.map(c => row('coach', c.coach_id, c.name, c.status, c.drop_in)),
-        ...r.marks.filter(m => m.kind === 'coach' && !now.coaches.some(c => c.coach_id === m.id)).map(m => row('coach', m.id, staff.find(c => c.id === m.id)?.name || 'Coach', '', true))
-      ];
-      const STAT = ['present', 'late', 'absent', 'excused'];
-      const one = (x, i) => `<div class="asst-row ${x.doubt ? 'doubt' : x.changed ? 'changed' : ''}"><div><b>${esc(x.name)}</b>${x.kind === 'coach' ? ' <span class="chip">Coach</span>' : ''}${x.drop ? ' <span class="chip drop">Drop-in</span>' : ''}${x.heard ? `<small>“${esc(x.heard)}”</small>` : ''}${x.doubt ? `<small class="asst-doubt">Double-check: ${esc(x.doubt)}</small>` : ''}</div><div class="att-marks">${STAT.map(k => `<button type="button" class="att-mark m-${k}" aria-checked="${k === x.status}" data-r="${i}" data-s="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div></div>`;
-      const paint = () => {
-        $('#aresult').innerHTML = `<section class="card section-gap"><h3>Check attendance</h3><small class="muted">${esc(fmtShort(A.date))}${r.rest ? ' · everyone not named: ' + r.rest : ''} · tap to fix anything, then save.${r.model ? ' · ' + esc(r.model.split('/').slice(1).join('/')) : ''}</small>
-          <div class="asst-list section-gap-sm">${rows.map(one).join('')}</div>
-          ${r.unclear?.length ? `<div class="notice warn-n section-gap-sm"><b>Not sure about</b><ul>${r.unclear.map(u => `<li>${esc(u)}</li>`).join('')}</ul></div>` : ''}
-          <div class="modal-actions"><span class="muted">${rows.filter(x => x.status).length} of ${rows.length} marked</span><button type="button" class="btn" id="asave">Save attendance</button></div></section>`;
-        $$('#aresult [data-r]').forEach(b => b.onclick = () => { rows[+b.dataset.r].status = b.dataset.s; paint(); });
-        $('#asave').onclick = async () => {
-          const pick = k => rows.filter(x => x.kind === k && x.status);
-          try {
-            const res = await api('attendance', { method: 'POST', body: JSON.stringify({ batch_id: A.batch, date: A.date, records: pick('student').map(x => ({ student_id: x.id, status: x.status })), coaches: pick('coach').map(x => ({ coach_id: x.id, status: x.status })) }) });
-            toast(`Saved ${res.saved} student${res.saved === 1 ? '' : 's'} and ${res.coaches} coach${res.coaches === 1 ? '' : 'es'}`);
-            A.text = ''; box.value = ''; $('#aresult').innerHTML = '<section class="card section-gap"><p class="chip ok">Attendance saved</p></section>';
-          } catch (e) { toast(e.message); }
-        };
+      if (r.saved) { el.innerHTML = `<p class="chip ok">Saved ${r.saved} change${r.saved === 1 ? '' : 's'}</p>`; return; }
+      const line = (a, i) => {
+        const what = a.type === 'skill' ? `<select data-k="status" data-i="${i}" aria-label="Status">${Object.entries(SL).map(([k, v]) => `<option value="${k}" ${k === a.status ? 'selected' : ''}>${v}</option>`).join('')}</select> <b>${esc(K.get(a.skill)?.name || '')}</b> <span class="muted">${esc(K.get(a.skill)?.apparatus || '')}</span>`
+          : a.type === 'count' ? `<b>${esc(metricName(a.metric))}</b> <input type="number" min="0" max="1000" step="any" value="${a.value}" data-k="value" data-i="${i}" class="asst-num" aria-label="Count">`
+          : `Note: <input value="${esc(a.worked_on)}" data-k="worked_on" data-i="${i}" aria-label="Worked on">${a.next_steps ? ` Next: <input value="${esc(a.next_steps)}" data-k="next_steps" data-i="${i}" aria-label="Next steps">` : ''}`;
+        return `<label class="pick asst-item ${a.doubt ? 'doubt' : ''}"><input type="checkbox" data-pick="${i}" ${a.off ?? a.doubt ? '' : 'checked'}><span><span class="asst-what"><b>${esc(nameOf(S.get(a.student)))}</b> · ${what}</span>${a.heard ? `<small>“${esc(a.heard)}”</small>` : ''}${a.doubt ? `<small class="asst-doubt">Double-check: ${esc(a.doubt)}</small>` : ''}</span></label>`;
       };
-      paint();
-    };
+      el.innerHTML = `<h4>Class notes to save</h4><small class="muted">Untick anything wrong, or fix it here.</small><div class="asst-list section-gap-sm">${acts.map(line).join('')}</div><div class="modal-actions"><button type="button" class="btn" data-save>Save checked changes</button></div>`;
+      el.querySelectorAll('[data-k]').forEach(x => x.onchange = () => { const a = acts[+x.dataset.i]; a[x.dataset.k] = x.dataset.k === 'value' ? Number(x.value) : x.value; });
+      el.querySelectorAll('[data-pick]').forEach(x => x.onchange = () => { acts[+x.dataset.pick].off = !x.checked; });
+      el.querySelector('[data-save]').onclick = async e => {
+        const chosen = acts.filter((_, i) => el.querySelector(`[data-pick="${i}"]`).checked);
+        if (!chosen.length) return toast('Nothing ticked');
+        e.target.disabled = true; const date = todayStr(); let done = 0;
+        try {
+          // Skills: one call per student, keeping any start date already recorded.
+          for (const sid of new Set(chosen.filter(a => a.type === 'skill').map(a => a.student))) {
+            const prog = new Map((await api('student-progress?student_id=' + encodeURIComponent(sid))).map(p => [p.skill_id, p]));
+            const list = chosen.filter(a => a.type === 'skill' && a.student === sid);
+            await api('student-progress', { method: 'POST', body: JSON.stringify({ student_id: sid, changes: list.map(a => ({ skill_id: a.skill, status: a.status, started_date: prog.get(a.skill)?.started_date || date, mastered_date: a.status === 'mastered' ? prog.get(a.skill)?.mastered_date || date : null })) }) });
+            done += list.length;
+          }
+          for (const a of chosen.filter(a => a.type === 'count')) {
+            if (TIMED.has(a.metric)) await api('rep-sessions', { method: 'POST', body: JSON.stringify({ student_id: a.student, exercise: a.metric, record_date: date, total: Math.round(a.value), taps: [] }) });
+            else await api('fitness', { method: 'POST', body: JSON.stringify({ student_id: a.student, record_date: date, values: { [a.metric]: a.value } }) });
+            done++;
+          }
+          for (const a of chosen.filter(a => a.type === 'note')) { await api('student-notes', { method: 'POST', body: JSON.stringify({ student_id: a.student, worked_on: a.worked_on, next_steps: a.next_steps }) }); done++; }
+          r.saved = done; toast(`Saved ${done} change${done === 1 ? '' : 's'}`); notesCard(el, r);
+        } catch (err) { toast(`Saved ${done}, then stopped: ${err.message}`); e.target.disabled = false; }
+      };
+    }
 
-    const save = async chosen => {
-      if (!chosen.length) return toast('Nothing ticked');
-      const btn = $('#asave'); btn.disabled = true;
-      const date = todayStr(); let done = 0;
-      try {
-        // Skills: one call per student, keeping any start date already recorded.
-        for (const sid of new Set(chosen.filter(a => a.type === 'skill').map(a => a.student))) {
-          const prog = new Map((await api('student-progress?student_id=' + encodeURIComponent(sid))).map(p => [p.skill_id, p]));
-          const list = chosen.filter(a => a.type === 'skill' && a.student === sid);
-          await api('student-progress', { method: 'POST', body: JSON.stringify({ student_id: sid, changes: list.map(a => ({ skill_id: a.skill, status: a.status, started_date: prog.get(a.skill)?.started_date || date, mastered_date: a.status === 'mastered' ? prog.get(a.skill)?.mastered_date || date : null })) }) });
-          done += list.length;
-        }
-        for (const a of chosen.filter(a => a.type === 'count')) {
-          if (TIMED.has(a.metric)) await api('rep-sessions', { method: 'POST', body: JSON.stringify({ student_id: a.student, exercise: a.metric, record_date: date, total: Math.round(a.value), taps: [] }) });
-          else await api('fitness', { method: 'POST', body: JSON.stringify({ student_id: a.student, record_date: date, values: { [a.metric]: a.value } }) });
-          done++;
-        }
-        for (const a of chosen.filter(a => a.type === 'note')) { await api('student-notes', { method: 'POST', body: JSON.stringify({ student_id: a.student, worked_on: a.worked_on, next_steps: a.next_steps }) }); done++; }
-        toast(`Saved ${done} change${done === 1 ? '' : 's'}`);
-        A.text = ''; box.value = '';
-        $('#aresult').innerHTML = `<section class="card section-gap"><p class="chip ok">Saved ${done} change${done === 1 ? '' : 's'}</p></section>`;
-      } catch (e) { toast(`Saved ${done}, then stopped: ${e.message}`); btn.disabled = false; }
-    };
+    /* ---- attendance: the batch's whole roster with the AI's marks filled in; drop-ins added ---- */
+    async function attCard(el, a) {
+      const batch = B.get(a.batch_id);
+      if (a.saved) { el.innerHTML = `<p class="chip ok">Attendance saved for ${esc(batch?.name || 'the batch')}</p>`; return; }
+      el.innerHTML = '<p class="muted">Loading the roster…</p>';
+      if (!a.rows) {
+        const now = await api('attendance?batch_id=' + encodeURIComponent(a.batch_id) + '&date=' + a.date).catch(() => null);
+        if (!now) { el.innerHTML = '<p class="error">Could not load that batch. Take attendance on the Attendance page.</p>'; return; }
+        const mark = (kind, id) => a.marks.find(m => m.kind === kind && m.id === id);
+        const row = (kind, id, nm, saved, drop) => { const m = mark(kind, id), guess = m && !m.doubt ? m.status : a.rest && !drop && !m ? a.rest : saved || ''; return { kind, id, name: nm, status: guess, drop, heard: m?.heard || '', changed: guess !== (saved || '') }; };
+        a.rows = [
+          ...now.students.map(s => row('student', s.student_id, s.first_name + ' ' + s.last_name, s.status, s.drop_in)),
+          ...a.marks.filter(m => m.kind === 'student' && !now.students.some(s => s.student_id === m.id)).map(m => row('student', m.id, nameOf(S.get(m.id) || {}), '', true)),
+          ...now.coaches.map(c => row('coach', c.coach_id, c.name, c.status, c.drop_in)),
+          ...a.marks.filter(m => m.kind === 'coach' && !now.coaches.some(c => c.coach_id === m.id)).map(m => row('coach', m.id, 'Coach', '', true))
+        ];
+      }
+      const rows = a.rows;
+      const one = (x, i) => `<div class="asst-row ${x.changed ? 'changed' : ''}"><div><b>${esc(x.name)}</b>${x.kind === 'coach' ? ' <span class="chip">Coach</span>' : ''}${x.drop ? ' <span class="chip drop">Drop-in</span>' : ''}${x.heard ? `<small>“${esc(x.heard)}”</small>` : ''}</div><div class="att-marks">${STAT.map(k => `<button type="button" class="att-mark m-${k}" aria-checked="${k === x.status}" data-r="${i}" data-s="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div></div>`;
+      el.innerHTML = `<h4>Attendance · ${esc(batch?.name || 'Batch')}</h4><small class="muted">${esc(fmtShort(a.date))}${a.rest ? ' · everyone not named: ' + a.rest : ''} · tap to fix anything, then save.</small>
+        <div class="asst-list section-gap-sm">${rows.map(one).join('')}</div>
+        <div class="modal-actions"><span class="muted">${rows.filter(x => x.status).length} of ${rows.length} marked</span><button type="button" class="btn" data-save>Save attendance</button></div>`;
+      el.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { rows[+b.dataset.r].status = b.dataset.s; rows[+b.dataset.r].changed = true; attCard(el, a); });
+      el.querySelector('[data-save]').onclick = async e => {
+        const pick = k => rows.filter(x => x.kind === k && x.status); e.target.disabled = true;
+        try {
+          const res = await api('attendance', { method: 'POST', body: JSON.stringify({ batch_id: a.batch_id, date: a.date, records: pick('student').map(x => ({ student_id: x.id, status: x.status })), coaches: pick('coach').map(x => ({ coach_id: x.id, status: x.status })) }) });
+          toast(`Saved ${res.saved} student${res.saved === 1 ? '' : 's'} and ${res.coaches} coach${res.coaches === 1 ? '' : 'es'}`); a.saved = true; attCard(el, a);
+        } catch (err) { toast(err.message); e.target.disabled = false; }
+      };
+    }
+
+    /* ---- an announcement or a demo practice, posted when the coach taps the button ---- */
+    function taskCard(el, t) {
+      el.innerHTML = `<h4>${t.type === 'practice' ? 'Schedule a practice' : 'Post an announcement'}</h4>
+        <small class="muted">${t.type === 'practice' ? esc(fmtShort(t.date)) + (t.start_time ? ' · ' + esc(fmtTime(t.start_time)) : '') + (t.location ? ' · ' + esc(t.location) : '') : esc(t.title)}</small>
+        ${t.type === 'practice' ? (t.notes ? `<p>${esc(t.notes)}</p>` : '') + '<p class="muted">Emails the kids in the demo and their families, shows in their announcements and posts in the demo chat.</p>' : `<p style="white-space:pre-line">${esc(t.body)}</p><p class="muted">Shows to all parents. No email is sent.</p>`}
+        <div class="card-actions">${t.done ? '<span class="chip ok">Done</span>' : `<button type="button" class="btn small" data-do>${t.type === 'practice' ? 'Schedule it' : 'Post it'}</button>`}</div>`;
+      el.querySelector('[data-do]') && (el.querySelector('[data-do]').onclick = async e => {
+        e.target.disabled = true;
+        try {
+          if (t.type === 'practice') { const x = await api('demos/' + t.demo_id + '/practice', { method: 'POST', body: JSON.stringify(t) }); toast(x.skipped ? 'Practice posted. Email is not connected.' : `Practice posted · ${x.emailed} emailed`); }
+          else { await api('announcements', { method: 'POST', body: JSON.stringify({ title: t.title, body: t.body, audience: 'parents' }) }); toast('Announcement posted'); }
+          t.done = true; taskCard(el, t);
+        } catch (err) { toast(err.message); e.target.disabled = false; }
+      });
+    }
+
+    /* ---- voice: Talk records; Stop sends the recording to be written down with the tracker's names ---- */
+    const rec = { on: false, stop: async () => {} };
+    const micBtn = $('#mic'), live = $('#live'), livetxt = $('#livetxt'), interim = $('#interim');
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { micBtn.hidden = true; }
+    micBtn.onclick = () => rec.on ? rec.stop() : start();
+    async function start() {
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch { return toast('Allow the microphone for this site to talk.'); }
+      const before = box.value.trim(), chunks = [], mr = new MediaRecorder(stream);
+      let words = null, heardLive = '', timer;
+      mr.ondataavailable = e => e.data.size && chunks.push(e.data);
+      if (SR && !ANDROID) { // live words while talking; replaced by the clearer version afterwards
+        words = new SR(); words.continuous = true; words.interimResults = true; words.lang = 'en-IN';
+        words.onresult = e => { let t = ''; heardLive = ''; for (let i = 0; i < e.results.length; i++) (e.results[i].isFinal ? (heardLive += e.results[i][0].transcript + ' ') : (t += e.results[i][0].transcript)); box.value = [before, heardLive.trim()].filter(Boolean).join(' '); interim.textContent = t; };
+        words.onerror = () => {}; words.onend = () => { if (rec.on) try { words.start(); } catch { /* stopped */ } };
+        try { words.start(); } catch { words = null; }
+      }
+      mr.start(); rec.on = true; micBtn.textContent = 'Stop'; live.hidden = false; livetxt.textContent = words ? 'Listening' : 'Recording';
+      timer = setTimeout(() => rec.stop(), MAX_SECONDS * 1000);
+      rec.stop = () => new Promise(done => {
+        clearTimeout(timer); rec.on = false; words?.stop(); interim.textContent = '';
+        mr.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          micBtn.textContent = 'Talk'; micBtn.disabled = true; livetxt.textContent = 'Writing it down…';
+          try {
+            const r = await api('assistant', { method: 'POST', body: JSON.stringify({ mode: 'hear', audio: await toWav(new Blob(chunks, { type: mr.mimeType })) }), signal: AbortSignal.timeout(30000) });
+            box.value = [before, r.text].filter(Boolean).join(' ');
+          } catch (err) {
+            if (!heardLive.trim()) toast('Could not write that down: ' + err.message);
+          } finally { A.text = box.value; micBtn.disabled = false; live.hidden = true; box.focus(); done(); }
+        };
+        mr.stop();
+      });
+    }
+
+    paint();
   };
   titles.assistant = 'Coach assistant';
 })();

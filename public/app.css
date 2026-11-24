@@ -795,7 +795,7 @@ main>header::after{content:"";position:absolute;left:0;right:0;bottom:-1px;heigh
 .asst-live i{width:10px;height:10px;border-radius:50%;background:var(--bad)}
 .asst-lang{display:flex;align-items:center;gap:8px;margin-left:auto;font-size:13px;color:var(--muted)}
 .asst-lang select{width:auto}
-#atext{min-height:180px;font-size:16px;line-height:1.55}
+#atext{min-height:0;font-size:16px;line-height:1.55}
 .asst-interim{min-height:20px;margin:6px 0 0;font-style:italic}
 .asst-list{display:grid;gap:6px}
 .asst-item{align-items:flex-start}
@@ -953,3 +953,17 @@ main>header::after{content:"";position:absolute;left:0;right:0;bottom:-1px;heigh
 body:has(.form-sheet,.modal-bg) #install-bar{display:none}
 .check-row{display:flex;align-items:flex-start;gap:10px;font-weight:500;margin:8px 0}
 .check-row input{width:auto;margin-top:3px;flex:none}
+
+/* coach assistant: one conversation */
+.asst-chat{display:flex;flex-direction:column;gap:12px}
+.asst-log{max-height:none;min-height:180px}
+.asst-reply{max-width:100%;width:100%;display:grid;gap:10px}
+.asst-answer{margin:0;white-space:pre-line}
+.asst-card{background:var(--surface,#fff);border-radius:10px;padding:12px 14px}
+.asst-card h4{margin:0 0 2px}
+.asst-empty{display:grid;gap:6px;justify-items:start}
+.asst-empty .link-btn{text-align:left}
+.asst-compose{display:grid;gap:8px;padding-top:8px}
+#atext{resize:vertical;height:64px}
+.asst-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.asst-tools #asend{margin-left:auto}

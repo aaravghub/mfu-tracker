@@ -1,7 +1,8 @@
 import { json } from './util.js';
 
-// Coach assistant: free AI models only. Turns what a coach said or typed into checked actions (skills, counts, notes).
-// Nothing is saved here; the browser shows the list and saves only what the coach confirms.
+// Coach assistant: free AI models only. One conversation that answers questions from the whole tracker and prepares
+// changes (skills, counts, notes, attendance, announcements, demo practices). Nothing is saved here; the browser shows
+// each change and saves only what the coach confirms.
 
 const OR_MODELS_URL = 'https://openrouter.ai/api/v1/models';
 // shortcut: Groq model names are fixed; update them here if Groq renames its free models.
@@ -135,35 +136,32 @@ export function validateAttendance(raw, { students, coaches }) {
   return { rest: ATT.has(raw?.rest) ? raw.rest : null, marks, unclear };
 }
 
-const ATT_PROMPT = `You take Mallakhamb class attendance from a coach's spoken or typed words. Names are often misheard by speech recognition; match them to the closest person in the lists by sound and spelling. Never invent people.
-Return only JSON: {"rest":"present"|"absent"|null,"marks":[{"kind":"student"|"coach","id":"<id>","status":"present"|"late"|"absent"|"excused","heard":"<the words>"}],"unclear":["..."]}
-"rest" is the status for everyone on the roster who is not named ("everyone's here except..." = present; "only X and Y came" = absent; null if the coach didn't say). Put every named person in "marks", including people not on the roster who came (drop-ins). Sick, injured or excused = excused. If a name matches several people or you are unsure, write it in "unclear" instead of guessing.`;
+const NAMES = `Names and skill names are often misspelled or misheard by speech recognition (for example "lower bagli tedhi" for "Ulti Bagli Tedhi", "das rang" for "Dasrang", "sadi adi" for "Sadhi Adhi"). Match each one to the closest name in the data by sound and spelling. When the coach names a batch or center, or the conversation is about one, match people to its kids first: if only one of them is close, it is that kid, without asking. Ask only when two kids fit equally well.`;
 
-const PROMPT = `You turn a Mallakhamb coach's spoken or typed class notes into actions. The text may come from speech recognition, so names and Mallakhamb terms are often misheard (for example "lower bagli tedhi" for "Ulti Bagli Tedhi", "das rang" for "Dasrang", "sadi adi" for "Sadhi Adhi"). Match every name and term to the closest entry in the lists below by sound and spelling. Never invent students, skills or tests.
-Return only JSON: {"actions":[...],"unclear":[...]}.
-Actions (use the short codes from the lists):
-- {"type":"skill","student":"s1","skill":"k1","status":"learning"|"mastered","heard":"<the words this came from>"}  (working on, started, practising = learning; got it, learned, mastered, completed, can do = mastered)
+// One assistant for everything: questions, class notes, attendance, announcements and demo practices, with follow-ups.
+const CHAT_PROMPT = `You are the assistant inside MFU Tracker, used by Mallakhamb coaches. You are talking with one coach. Earlier messages are the conversation so far, so follow-ups ("who else?", "what about rope?", "mark them present too") refer to it.
+You do two things:
+1. Answer questions from the DATA below. Be short and specific: names, numbers, dates. Plain sentences or a short list, no markdown symbols. If the data does not have the answer, say so; never invent people, dates or numbers. Students (the kids) and parents are different people: questions about kids, a batch or a class are answered with students only; mention parents only when asked about parents.
+2. Prepare changes when the coach tells you what happened in class or asks you to do something. You never save anything yourself: the coach checks each change and saves it. Say briefly in "answer" what you prepared.
+${NAMES}
+Skills: each student lists the skill codes they are learning and have mastered; a student with neither for a skill has not started it. In "answer" always write names, never codes.
+Return only JSON: {"answer":"...","actions":[...],"unclear":["..."]}. Actions use the codes in the data:
+- {"type":"skill","student":"s1","skill":"k1","status":"learning"|"mastered","heard":"<the words>"}  (working on, started, practising = learning; got it, learned, completed, can do = mastered)
 - {"type":"count","student":"s1","metric":"<test key>","value":<number>,"heard":"..."}  (e.g. "Riya did 32 dasrang" = dasrang_1min 32; seconds for holds)
-- {"type":"note","student":"s1","worked_on":"...","next_steps":"...","heard":"..."}  (only for general comments that are not a skill or a count)
-Names and skill names are often misspelled or misheard by speech recognition. Match each one to the closest name in the data by sound and spelling. When the coach names a batch or center, match people to that batch's or center's kids first: if only one of them is close, it is that kid, without asking. Ask only when two kids fit equally well.
-For several students, use "students":["s1","s2"] instead of "student". For a whole batch use "batch":"b1" and list anyone left out in "except":["s5"]; do not list the batch's students yourself. "Both", "all of them" and pronouns refer to the students just named. If a student name matches several students, or you are unsure, put a short sentence in "unclear" instead of guessing.`;
+- {"type":"note","student":"s1","worked_on":"...","next_steps":"...","heard":"..."}  (general comments that are not a skill or a count)
+  For several students use "students":["s1","s2"]; for a whole batch use "batch":"b1" and put anyone left out in "except":["s5"].
+- {"type":"attendance","batch":"b1","date":"YYYY-MM-DD","rest":"present"|"absent"|null,"marks":[{"kind":"student"|"coach","id":"s1 or c1","status":"present"|"late"|"absent"|"excused","heard":"..."}]}  (date is today unless the coach says another day; "rest" is everyone in the batch not named: "everyone's here except..." = present, "only X and Y came" = absent; sick or injured = excused; kids from other batches who came go in "marks" as drop-ins. If you cannot tell which batch, ask in "answer" and prepare no attendance.)
+- {"type":"announcement","title":"...","body":"..."}  (an announcement to parents)
+- {"type":"practice","demo":"d1","date":"YYYY-MM-DD","start_time":"HH:MM","end_time":"HH:MM","location":"...","notes":"..."}  (a practice for a demo)
+If something the coach said matches nothing in the data, write it in "unclear" instead of guessing.`;
 
 const CHECK = `You double-check an assistant. Given a coach's words and the actions it proposed, list the actions the words do not clearly support (wrong student, wrong skill, wrong number, wrong status) and anything the coach clearly asked for that is missing. Return only JSON: {"wrong":[{"index":<number>,"why":"..."}],"missing":["..."]}.`;
 
-// ---- Ask anything: the whole tracker as compact text, and a free model answers from it ----
-const ASK_PROMPT = `You are the assistant inside MFU Tracker, used by Mallakhamb coaches. Answer the coach's question using only the data below. Be short and specific: names, numbers, dates. Plain sentences or a short list, no markdown symbols. If the data does not have the answer, say so; never guess or invent people, dates or numbers.
-Students (the kids) and parents are different people. When the coach asks about kids, students, a batch or a class, answer with students only; mention parents only when asked about parents.
-Names and skill names are often misspelled or misheard by speech recognition. Match each one to the closest name in the data by sound and spelling. When the coach names a batch or center, match people to that batch's or center's kids first: if only one of them is close, it is that kid, without asking. Ask only when two kids fit equally well.
-Skills: the Skills list gives every skill a code. Each student lists the skill codes they are learning and have mastered. A student who has neither for a skill has not started it. So you can answer who has not started, is learning or has mastered any skill, and for a batch use its kid list. Always write skill names, never codes.
-Return only JSON: {"answer":"...","actions":[...]}. "actions" is empty unless the coach asks you to DO one of these two things:
-- {"type":"announcement","title":"...","body":"..."}  (post an announcement to parents)
-- {"type":"practice","demo":"<demo code like d1>","date":"YYYY-MM-DD","start_time":"HH:MM","end_time":"HH:MM","location":"...","notes":"..."}  (schedule a practice for a demo; work out the date from today's date)
-The coach confirms every action before it happens, so say in "answer" what you prepared. You cannot do anything else; for other changes, say which page to use.`;
-
 // One query at a time so a missing table or column loses only its own section, never the whole answer.
 const rowsOf = async (env, sql) => { try { return (await env.DB.prepare(sql).all()).results; } catch { return []; } };
+const isDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d || '');
 
-export async function snapshot(env) {
+export async function snapshot(env, today = new Date().toISOString().slice(0, 10)) {
   const [centers, coaches, batches, bs, bc, students, links, att, absent, skills, prog, fit, notes, events, demos, ds, practices, meetings, reqs, anns, scores, spots] = await Promise.all([
     'SELECT id,name FROM centers',
     'SELECT id,name,center_id FROM coaches WHERE COALESCE(active,1)=1',
@@ -191,18 +189,21 @@ export async function snapshot(env) {
   const by = (rows, key) => { const m = new Map(); for (const r of rows) (m.get(r[key]) || m.set(r[key], []).get(r[key])).push(r); return m; };
   const cn = new Map(centers.map(c => [c.id, c.name])), sn = new Map(students.map(s => [s.id, s.first_name + ' ' + (s.last_name || '')])), bn = new Map(batches.map(b => [b.id, b.name])), kn = new Map(coaches.map(c => [c.id, c.name]));
   const sb = by(bs, 'student_id'), bsB = by(bs, 'batch_id'), bcB = by(bc, 'batch_id'), pl = by(links, 'student_id'), at = by(att, 'student_id'), pr = by(prog, 'student_id'), ft = by(fit, 'student_id'), dsD = by(ds, 'demo_id'), spD = by(spots, 'demo_id');
-  const ab = new Map(absent.map(r => [r.student_id, r.d])), kc = shortCodes('k', skills);
+  const ab = new Map(absent.map(r => [r.student_id, r.d]));
+  // Short codes stand in for ids: smaller prompts, and the model can point at exactly one person, batch or skill.
+  const st = shortCodes('s', students), kc = shortCodes('k', skills), bcd = shortCodes('b', batches), cc = shortCodes('c', coaches), demoCodes = shortCodes('d', demos);
+  const rosters = new Map(batches.map(b => [b.id, new Set((bsB.get(b.id) || []).map(x => x.student_id).filter(id => st.to.has(id)))]));
   const skillCodes = (id, status) => (pr.get(id) || []).filter(p => p.status === status && kc.to.has(p.skill_id)).map(p => kc.to.get(p.skill_id)).join(' ');
-  const demoCodes = shortCodes('d', demos), cut = (v, n) => String(v || '').replace(/\s+/g, ' ').slice(0, n);
+  const cut = (v, n) => String(v || '').replace(/\s+/g, ' ').slice(0, n);
   const text = [
-    'Today: ' + new Date().toISOString().slice(0, 10) + ' (' + new Date().toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }) + ')',
+    'Today: ' + today + ' (' + new Date(today + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }) + ')',
     'Centers: ' + centers.map(c => c.name).join(', '),
-    'Coaches (name|center|batches):\n' + coaches.map(c => `${c.name}|${cn.get(c.center_id) || ''}|${bc.filter(x => x.coach_id === c.id).map(x => bn.get(x.batch_id)).filter(Boolean).join(', ')}`).join('\n'),
-    'Batches (name|center|days|start|coaches|kids in it):\n' + batches.map(b => `${b.name}|${cn.get(b.center_id) || ''}|${b.days || ''}|${b.start_time || ''}|${(bcB.get(b.id) || []).map(x => kn.get(x.coach_id)).filter(Boolean).join(', ')}|${(bsB.get(b.id) || []).map(x => sn.get(x.student_id)).filter(Boolean).join(', ')}`).join('\n'),
+    'Coaches (code|name|center|batches):\n' + coaches.map(c => `${cc.to.get(c.id)}|${c.name}|${cn.get(c.center_id) || ''}|${bc.filter(x => x.coach_id === c.id).map(x => bn.get(x.batch_id)).filter(Boolean).join(', ')}`).join('\n'),
+    'Batches (code|name|center|days|start|coaches|kids in it):\n' + batches.map(b => `${bcd.to.get(b.id)}|${b.name}|${cn.get(b.center_id) || ''}|${b.days || ''}|${b.start_time || ''}|${(bcB.get(b.id) || []).map(x => kn.get(x.coach_id)).filter(Boolean).join(', ')}|${(bsB.get(b.id) || []).map(x => sn.get(x.student_id)).filter(Boolean).join(', ')}`).join('\n'),
     'Skills (code|apparatus|level|name):\n' + skills.map(k => `${kc.to.get(k.id)}|${k.apparatus}|${k.general ? 'general' : 'L' + k.level}|${k.name}`).join('\n'),
-    'Students, the kids (name|center|levels pole/rope/yoga|batches|attendance last 60 days present/late/absent/excused|last absent|skill codes learning|skill codes mastered|latest fitness):\n' + students.map(s => {
+    'Students, the kids (code|name|center|levels pole/rope/yoga|batches|attendance last 60 days present/late/absent/excused|last absent|skill codes learning|skill codes mastered|latest fitness):\n' + students.map(s => {
       const a = Object.fromEntries((at.get(s.id) || []).map(r => [r.status, r.n]));
-      return [sn.get(s.id), cn.get(s.center_id) || '', `${s.pole_level}/${s.rope_level}/${s.yoga_level}`, (sb.get(s.id) || []).map(x => bn.get(x.batch_id)).filter(Boolean).join(', '),
+      return [st.to.get(s.id), sn.get(s.id), cn.get(s.center_id) || '', `${s.pole_level}/${s.rope_level}/${s.yoga_level}`, (sb.get(s.id) || []).map(x => bn.get(x.batch_id)).filter(Boolean).join(', '),
         `${a.present || 0}/${a.late || 0}/${a.absent || 0}/${a.excused || 0}`, ab.get(s.id) || '', skillCodes(s.id, 'learning'), skillCodes(s.id, 'mastered'),
         (ft.get(s.id) || []).map(f => `${f.metric}=${f.value}`).join(' ')].join('|');
     }).join('\n'),
@@ -218,86 +219,87 @@ export async function snapshot(env) {
     'Recent announcements (date|title|text):\n' + anns.map(a => `${cut(a.created_at, 10)}|${a.title}|${cut(a.body, 160)}`).join('\n'),
     'Competition scores (date|event|student|apparatus|score):\n' + scores.map(c => `${c.event_date}|${c.title}|${c.student}|${c.apparatus}|${c.score}`).join('\n')
   ].join('\n\n');
-  return { text, demoCodes };
+  return { text, demoCodes, st, kc, bc: bcd, cc, rosters, students, skills, coaches, batches };
 }
 
-// Keeps only actions the app can really do, with clean values.
+// Keeps only announcement and practice actions the app can really do, with clean values.
 export function validateAsk(raw, demoCodes) {
   const str = (v, n) => String(v ?? '').trim().slice(0, n), time = v => /^\d{2}:\d{2}$/.test(v || '') ? v : '';
   const actions = [];
-  for (const a of (Array.isArray(raw?.actions) ? raw.actions : []).slice(0, 5)) {
+  for (const a of (Array.isArray(raw?.actions) ? raw.actions : []).slice(0, 20)) {
     if (a?.type === 'announcement' && str(a.title, 200)) actions.push({ type: 'announcement', title: str(a.title, 200), body: str(a.body, 6000) });
-    else if (a?.type === 'practice' && demoCodes.from.has(a.demo) && /^\d{4}-\d{2}-\d{2}$/.test(a.date || '')) actions.push({ type: 'practice', demo_id: demoCodes.from.get(a.demo), date: a.date, start_time: time(a.start_time), end_time: time(a.end_time), location: str(a.location, 200), notes: str(a.notes, 2000) });
+    else if (a?.type === 'practice' && demoCodes.from.has(a.demo) && isDate(a.date)) actions.push({ type: 'practice', demo_id: demoCodes.from.get(a.demo), date: a.date, start_time: time(a.start_time), end_time: time(a.end_time), location: str(a.location, 200), notes: str(a.notes, 2000) });
   }
   return { answer: str(raw?.answer, 6000), actions };
 }
 
-async function askEverything(env, text) {
-  const { text: data, demoCodes } = await snapshot(env);
-  const r = await askFree(env, [{ role: 'system', content: ASK_PROMPT + '\n\nDATA\n' + data }, { role: 'user', content: text }]);
-  if (!r.data) return json({ error: 'No free AI model answered in time. ' + r.tried.join(' · '), tried: r.tried }, 503);
-  const out = validateAsk(r.data, demoCodes);
-  if (!out.answer && !out.actions.length) return json({ error: 'The assistant gave an empty answer. Try asking again in other words.' }, 502);
-  return json({ ...out, model: r.model });
+// Splits one model reply into what the browser shows: the answer, class-note changes, attendance and tasks.
+export function splitReply(data, snap, metricKeys, today) {
+  const raw = Array.isArray(data?.actions) ? data.actions.slice(0, 200) : [];
+  const notes = validate(expandActions({ actions: raw.filter(a => ['skill', 'count', 'note'].includes(a?.type)), unclear: data?.unclear }, { student: snap.st, skill: snap.kc, batch: snap.bc, rosters: snap.rosters }), { students: snap.students, skills: snap.skills, metrics: metricKeys });
+  const attendance = raw.filter(a => a?.type === 'attendance' && snap.bc.from.has(a.batch)).slice(0, 4).map(a => {
+    const marks = (Array.isArray(a.marks) ? a.marks : []).map(m => ({ ...m, id: (m?.kind === 'coach' ? snap.cc : snap.st).from.get(m?.id) || m?.id }));
+    const v = validateAttendance({ ...a, marks, unclear: [] }, { students: snap.students, coaches: snap.coaches });
+    notes.unclear.push(...v.unclear);
+    return { batch_id: snap.bc.from.get(a.batch), date: isDate(a.date) ? a.date : today, rest: v.rest, marks: v.marks };
+  });
+  const tasks = validateAsk({ actions: raw }, snap.demoCodes).actions;
+  return { answer: String(data?.answer || '').trim().slice(0, 6000), actions: notes.actions, attendance, tasks, unclear: notes.unclear.slice(0, 20) };
+}
+
+async function chat(env, body) {
+  const msgs = (Array.isArray(body.messages) ? body.messages : [{ role: 'user', content: body.text }])
+    .filter(m => (m?.role === 'user' || m?.role === 'assistant') && String(m.content || '').trim())
+    .slice(-12).map(m => ({ role: m.role, content: String(m.content).slice(0, 6000) }));
+  if (msgs.at(-1)?.role !== 'user') return json({ error: 'Say or type something first.' }, 400);
+  const metrics = (Array.isArray(body.metrics) ? body.metrics : []).filter(m => Array.isArray(m) && /^[a-z0-9_]{1,40}$/.test(m[0])).slice(0, 60);
+  const today = isDate(body.today) ? body.today : new Date().toISOString().slice(0, 10), deadline = Date.now() + 22000;
+  const snap = await snapshot(env, today);
+  const data = snap.text + '\n\nTests (key|name):\n' + metrics.map(m => m[0] + '|' + String(m[1]).slice(0, 60)).join('\n');
+  const first = await askFree(env, [{ role: 'system', content: CHAT_PROMPT + '\n\nDATA\n' + data }, ...msgs], { deadline });
+  if (!first.data) return json({ error: 'No free AI model answered in time. ' + first.tried.join(' · '), tried: first.tried }, 503);
+  const out = splitReply(first.data, snap, metrics.map(m => m[0]), today);
+  if (!out.answer && !out.actions.length && !out.attendance.length && !out.tasks.length) return json({ error: 'The assistant gave an empty answer. Try again in other words.' }, 502);
+
+  // Second look at class-note changes, preferably by a different free model, when there is time left.
+  if (out.actions.length && deadline - Date.now() > 5000) {
+    const names = new Map(snap.students.map(s => [s.id, s.first_name + ' ' + (s.last_name || '')])), sk = new Map(snap.skills.map(s => [s.id, s.name]));
+    const listed = out.actions.map((a, i) => `${i}: ${names.get(a.student)} ${a.type === 'skill' ? a.status + ' ' + sk.get(a.skill) : a.type === 'count' ? a.metric + ' = ' + a.value : 'note: ' + a.worked_on + ' ' + a.next_steps}`).join('\n');
+    const check = await askFree(env, [{ role: 'system', content: CHECK }, { role: 'user', content: `Coach said:\n${msgs.at(-1).content}\n\nProposed actions:\n${listed}` }], { skip: first.model, deadline });
+    for (const w of Array.isArray(check.data?.wrong) ? check.data.wrong : []) if (out.actions[w?.index]) out.actions[w.index].doubt = String(w.why || 'The double-check was not sure about this one.').slice(0, 200);
+    for (const m of (Array.isArray(check.data?.missing) ? check.data.missing : []).slice(0, 10)) out.unclear.push('Possibly missed: ' + String(m).slice(0, 200));
+  }
+  return json({ ...out, model: first.model });
+}
+
+// Voice: the recording goes to a Gemini model with every student, coach, batch and skill name, so it writes names
+// the way they are spelled here instead of guessing English words.
+const HEAR = `Write down exactly what this Mallakhamb coach says, in English, as plain sentences. They talk about students, coaches, batches and Mallakhamb skills. Whenever a word sounds like one of the names below, spell it exactly as listed. Do not answer or add anything. Return only JSON: {"text":"..."}.`;
+async function hear(env, body) {
+  if (!env.GEMINI_API_KEY) return json({ error: 'Clear voice needs a GEMINI_API_KEY secret in Cloudflare.' }, 503);
+  const audio = String(body.audio || '');
+  if (!/^[A-Za-z0-9+/=]{100,}$/.test(audio.slice(0, 200)) || audio.length > 9e6) return json({ error: 'That recording could not be read. Keep it under 3 minutes.' }, 400);
+  const [students, coaches, batches, skills] = await Promise.all([
+    "SELECT first_name||' '||COALESCE(last_name,'') AS n FROM students WHERE COALESCE(active,1)=1",
+    'SELECT name AS n FROM coaches WHERE COALESCE(active,1)=1', 'SELECT name AS n FROM batches WHERE COALESCE(active,1)=1',
+    'SELECT DISTINCT name AS n FROM skills WHERE COALESCE(active,1)=1'
+  ].map(q => rowsOf(env, q)));
+  const list = (t, rows) => t + ': ' + rows.map(r => String(r.n).trim()).filter(Boolean).join(', ');
+  const vocab = [list('Students', students), list('Coaches', coaches), list('Batches', batches), list('Skills', skills)].join('\n');
+  const messages = [{ role: 'system', content: HEAR + '\n\n' + vocab }, { role: 'user', content: [{ type: 'input_audio', input_audio: { data: audio, format: 'wav' } }] }];
+  const deadline = Date.now() + 24000, tried = [];
+  for (const m of await geminiModels(env.GEMINI_API_KEY)) {
+    const left = deadline - Date.now(); if (left < 2000) break;
+    try { const w = await callOne({ url: GEMINI + '/chat/completions', key: env.GEMINI_API_KEY, model: m, name: 'gemini/' + m, extra: { reasoning_effort: 'low' } }, messages, Math.min(left, 18000), new AbortController().signal); return json({ text: String(w.data.text || '').trim().slice(0, 20000), model: w.model }); }
+    catch (e) { tried.push(m + ': ' + e.message); }
+  }
+  return json({ error: 'Could not turn the recording into text. ' + tried.join(' · ') }, 503);
 }
 
 export async function handleAssistant(path, method, request, env) {
   if (path !== 'assistant' || method !== 'POST') return null;
   if (!env.OPENROUTER_API_KEY && !env.GROQ_API_KEY && !env.GEMINI_API_KEY) return json({ error: 'The AI assistant needs a free OPENROUTER_API_KEY (or GROQ_API_KEY / GEMINI_API_KEY) secret in Cloudflare.', setup: true }, 503);
   const body = await request.json().catch(() => null);
-  const text = String(body?.text || '').trim().slice(0, 20000);
-  if (!text) return json({ error: 'Say or type something first.' }, 400);
-  if (body.mode === 'attendance') return attendanceFromWords(env, text, body);
-  if (body.mode === 'ask') return askEverything(env, text);
-  const metrics = (Array.isArray(body.metrics) ? body.metrics : []).filter(m => Array.isArray(m) && /^[a-z0-9_]{1,40}$/.test(m[0])).slice(0, 60);
-  const deadline = Date.now() + 20000;
-  const [students, skills, batches, members] = (await env.DB.batch([
-    env.DB.prepare('SELECT id,first_name,last_name FROM students WHERE COALESCE(active,1)=1'),
-    env.DB.prepare('SELECT id,apparatus,level,name,COALESCE(general,0) AS general FROM skills WHERE COALESCE(active,1)=1'),
-    env.DB.prepare('SELECT id,name,days FROM batches WHERE COALESCE(active,1)=1'),
-    env.DB.prepare('SELECT batch_id,student_id FROM batch_students')
-  ])).map(r => r.results);
-  const st = shortCodes('s', students), kc = shortCodes('k', skills), bc = shortCodes('b', batches);
-  const rosters = new Map(batches.map(b => [b.id, new Set()]));
-  for (const m of members) if (st.to.has(m.student_id)) rosters.get(m.batch_id)?.add(m.student_id);
-  const lists = `Students (code|name):\n${students.map(s => st.to.get(s.id) + '|' + s.first_name + ' ' + (s.last_name || '')).join('\n')}\n\nBatches (code|name|days|kids in it):\n${batches.map(b => bc.to.get(b.id) + '|' + b.name + '|' + (b.days || '') + '|' + [...(rosters.get(b.id) || [])].map(id => st.to.get(id)).join(' ')).join('\n')}\n\nSkills (code|apparatus level|name):\n${skills.map(s => kc.to.get(s.id) + '|' + s.apparatus + ' ' + (s.general ? 'general' : 'L' + s.level) + '|' + s.name).join('\n')}\n\nTests (key|name):\n${metrics.map(m => m[0] + '|' + String(m[1]).slice(0, 60)).join('\n')}`;
-
-  const first = await askFree(env, [{ role: 'system', content: PROMPT + '\n\n' + lists }, { role: 'user', content: text }], { deadline });
-  if (!first.data) return json({ error: 'No free AI model answered in time. ' + first.tried.join(' · '), tried: first.tried }, 503);
-  const result = validate(expandActions(first.data, { student: st, skill: kc, batch: bc, rosters }), { students, skills, metrics: metrics.map(m => m[0]) });
-
-  // Second look, preferably by a different free model: flag actions the words do not support.
-  const names = new Map(students.map(s => [s.id, s.first_name + ' ' + (s.last_name || '')])), sk = new Map(skills.map(s => [s.id, s.name]));
-  const listed = result.actions.map((a, i) => `${i}: ${names.get(a.student)} ${a.type === 'skill' ? a.status + ' ' + sk.get(a.skill) : a.type === 'count' ? a.metric + ' = ' + a.value : 'note: ' + a.worked_on + ' ' + a.next_steps}`).join('\n');
-  // Only when there is time left; the coach still reviews every item either way.
-  const check = result.actions.length && deadline - Date.now() > 5000 ? await askFree(env, [{ role: 'system', content: CHECK }, { role: 'user', content: `Coach said:\n${text}\n\nProposed actions:\n${listed}` }], { skip: first.model, deadline }) : { data: null };
-  const flags = new Map((Array.isArray(check.data?.wrong) ? check.data.wrong : []).filter(w => Number.isInteger(w?.index)).map(w => [w.index, String(w.why || '').slice(0, 200)]));
-  result.actions.forEach((a, i) => { if (flags.has(i)) a.doubt = flags.get(i) || 'The double-check was not sure about this one.'; });
-  for (const m of (Array.isArray(check.data?.missing) ? check.data.missing : []).slice(0, 10)) result.unclear.push('Possibly missed: ' + String(m).slice(0, 200));
-  return json({ ...result, model: first.model, checked_by: check.model || null });
-}
-
-async function attendanceFromWords(env, text, body) {
-  if (!body.batch_id) return json({ error: 'Choose a batch first.' }, 400);
-  const [roster, crew, students, coaches] = (await env.DB.batch([
-    env.DB.prepare('SELECT student_id AS id FROM batch_students WHERE batch_id=?').bind(body.batch_id),
-    env.DB.prepare('SELECT coach_id AS id FROM batch_coaches WHERE batch_id=?').bind(body.batch_id),
-    env.DB.prepare('SELECT id,first_name,last_name FROM students WHERE COALESCE(active,1)=1'),
-    env.DB.prepare('SELECT id,name FROM coaches WHERE COALESCE(active,1)=1')
-  ])).map(r => r.results);
-  const deadline = Date.now() + 20000;
-  const onRoster = new Set(roster.map(r => r.id)), onCrew = new Set(crew.map(r => r.id));
-  const name = s => s.first_name + ' ' + (s.last_name || '');
-  const st = shortCodes('s', students), cc = shortCodes('c', coaches);
-  const lists = `Roster students (id|name):\n${students.filter(s => onRoster.has(s.id)).map(s => st.to.get(s.id) + '|' + name(s)).join('\n')}\n\nBatch coaches (id|name):\n${coaches.filter(c => onCrew.has(c.id)).map(c => cc.to.get(c.id) + '|' + c.name).join('\n')}\n\nOther students who may drop in (id|name):\n${students.filter(s => !onRoster.has(s.id)).map(s => st.to.get(s.id) + '|' + name(s)).join('\n')}\n\nOther coaches (id|name):\n${coaches.filter(c => !onCrew.has(c.id)).map(c => cc.to.get(c.id) + '|' + c.name).join('\n')}`;
-  const first = await askFree(env, [{ role: 'system', content: ATT_PROMPT + '\n\n' + lists }, { role: 'user', content: text }], { deadline });
-  if (!first.data) return json({ error: 'No free AI model answered in time. ' + first.tried.join(' · '), tried: first.tried }, 503);
-  for (const m of Array.isArray(first.data.marks) ? first.data.marks : []) m.id = (m.kind === 'coach' ? cc : st).from.get(m.id) || m.id;
-  const result = validateAttendance(first.data, { students, coaches });
-  const who = new Map([...students.map(s => ['student' + s.id, name(s)]), ...coaches.map(c => ['coach' + c.id, c.name])]);
-  const listed = [result.rest ? `everyone else on the roster: ${result.rest}` : null, ...result.marks.map((m, i) => `${i}: ${who.get(m.kind + m.id)} ${m.status}`)].filter(Boolean).join('\n');
-  const check = result.marks.length && deadline - Date.now() > 5000 ? await askFree(env, [{ role: 'system', content: CHECK }, { role: 'user', content: `Coach said:\n${text}\n\nProposed attendance:\n${listed}` }], { skip: first.model, deadline }) : { data: null };
-  for (const w of Array.isArray(check.data?.wrong) ? check.data.wrong : []) if (result.marks[w?.index]) result.marks[w.index].doubt = String(w.why || 'The double-check was not sure about this one.').slice(0, 200);
-  for (const m of (Array.isArray(check.data?.missing) ? check.data.missing : []).slice(0, 10)) result.unclear.push('Possibly missed: ' + String(m).slice(0, 200));
-  return json({ ...result, model: first.model, checked_by: check.model || null });
+  if (!body) return json({ error: 'Say or type something first.' }, 400);
+  return body.mode === 'hear' ? hear(env, body) : chat(env, body);
 }
