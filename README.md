@@ -1,5 +1,7 @@
 # MFU Tracker
 
+Built by [Aarav Gupta](https://aaravgupta.pages.dev).
+
 Mallakhamb Federation USA management system starter, designed for Cloudflare Pages + Pages Functions + D1. The interface is responsive and uses the MFU orange, blue, and white palette.
 
 ## What's new
