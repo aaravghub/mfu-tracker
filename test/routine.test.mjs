@@ -28,3 +28,14 @@ test('group from library, else from level; routine lines match library names', (
   assert.equal(matchSkill('ulti adhi', lib).name, 'Ulti Adhi');
   assert.equal(matchSkill('Something new', lib), null);
 });
+
+test('routine lines: library skills by name, custom skills carry group and type', () => {
+  const { parseLine, lineOf } = ctx.window.mfuRoutineScore;
+  const lib = [{ name: 'Khadi Zap', difficulty: 'C' }, { name: 'Dasarang', level: 5 }];
+  const a = parseLine('1. khadi zap', lib);
+  assert.equal(a.skill.name, 'Khadi Zap'); assert.equal(a.group, 'C'); assert.equal(lineOf(a), 'Khadi Zap');
+  const b = parseLine('Spin drop [b, Catch]', lib);
+  assert.equal(b.skill, undefined); assert.equal(b.group, 'B'); assert.equal(b.kind, 'catch'); assert.equal(lineOf(b), 'Spin drop [B, catch]');
+  const c = parseLine('Something new', lib);
+  assert.equal(c.group, ''); assert.equal(c.kind, '');
+});

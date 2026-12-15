@@ -36,12 +36,20 @@
   }
   // "3. Dronasan (left)" -> the library skill it names, if any: exact name first, then the longest name it contains.
   const norm = t => t.toLowerCase().replace(/^\s*(\d+[.)]|[-*•])\s*/, '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // A routine line is a library skill's name, or a custom skill tagged "Name [B, catch]".
+  const TAG = /\s*\[([ABC])\s*,\s*(catch|transition|hold)\]\s*$/i, KINDS = ['catch', 'transition', 'hold'];
+  function parseLine(line, lib) {
+    const text = line.replace(/^\s*(\d+[.)]|[-*•])\s*/, ''), t = text.match(TAG), name = (t ? text.slice(0, t.index) : text).trim();
+    const skill = lib.find(k => norm(k.name) === norm(name));
+    return { name: skill ? skill.name : name, skill, group: t ? t[1].toUpperCase() : skill ? groupOf(skill) : '', kind: t ? t[2].toLowerCase() : '' };
+  }
+  const lineOf = i => i.skill ? i.skill.name : `${i.name} [${i.group}, ${i.kind}]`;
   function matchSkill(line, skills) {
     const n = norm(line); if (!n) return null;
     return skills.find(s => norm(s.name) === n) || skills.filter(s => norm(s.name).length > 3 && n.includes(norm(s.name))).sort((a, b) => b.name.length - a.name.length)[0] || null;
   }
   window.mfuGroupOf = groupOf;
-  window.mfuRoutineScore = { score, DEDUCTIONS, matchSkill, groupOf, MFI_LIST };
+  window.mfuRoutineScore = { score, DEDUCTIONS, parseLine, lineOf, matchSkill, groupOf, MFI_LIST };
   if (typeof PAGES === 'undefined') return; // loaded by a test
 
   // Type part of a name to narrow the student list.
@@ -54,11 +62,62 @@
   };
   const byName = list => list.filter(s => s.active !== 0).sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
 
+  // Routines are built from the skill library. A skill not in it must say its group (A/B/C) and whether it is a catch, transition or hold.
   PAGES.routines = async () => {
-    await routines();
-    const students = byName(await api('students'));
-    $('#rstudent').closest('label').insertAdjacentHTML('beforebegin', '<label class="wide">Find a student<input id="rq" type="search" placeholder="Type a name" autocomplete="off"></label>');
-    nameSearch($('#rq'), $('#rstudent'), students);
+    const [students, list, skills] = await Promise.all([api('students').then(byName), api('routines'), api('skills?include=general')]);
+    $('#content').innerHTML = welcome('Student routines', 'Build each kid\'s pole and rope routine from the skill library.') + `<div class="card"><div class="form-grid">
+      <label>Find a student<input id="rq" type="search" placeholder="Type a name" autocomplete="off"></label><label>Student<select id="rstudent"></select></label>
+      <label class="wide">Routine type<select id="rtype"><option value="pole">Pole routine</option><option value="rope">Rope routine</option></select></label></div>
+      <div id="rb" class="section-gap"><p class="muted">Choose a student.</p></div>
+      <div class="section-gap"><b>Routine photo</b><div id="rphoto"></div></div>
+      <div class="modal-actions"><button class="btn" id="save-routine">Save routine</button></div></div>`;
+    const sel = $('#rstudent');
+    sel.innerHTML = '<option value="">Choose student</option>' + students.map(s => `<option value="${esc(s.id)}">${esc(nameOf(s))}</option>`).join('');
+    nameSearch($('#rq'), sel, students);
+    let items = [], lib = [];
+    const draw = () => {
+      $('#rb').innerHTML = `<ol class="rs-list rb-list">${items.map((i, k) => `<li class="${!i.skill && (!i.group || !i.kind) ? 'rb-missing' : ''}"><span class="rs-name">${esc(i.name)}${i.skill ? ` <small class="muted">· library · Group ${groupOf(i.skill)}</small>` : ''}</span>
+          ${i.skill ? '<span></span>' : `<span class="rb-tag"><select data-g="${k}" aria-label="Group for ${esc(i.name)}"><option value="">Group?</option>${['A', 'B', 'C'].map(g => `<option ${i.group === g ? 'selected' : ''}>${g}</option>`).join('')}</select><select data-kind="${k}" aria-label="Type for ${esc(i.name)}"><option value="">Type?</option>${KINDS.map(t => `<option value="${t}" ${i.kind === t ? 'selected' : ''}>${t[0].toUpperCase() + t.slice(1)}</option>`).join('')}</select></span>`}
+          <span class="rs-marks"><button type="button" class="icon-btn" data-mv="${k}|-1" ${k ? '' : 'disabled'} aria-label="Move up">↑</button><button type="button" class="icon-btn" data-mv="${k}|1" ${k < items.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button type="button" class="icon-btn" data-rm="${k}" aria-label="Remove">✕</button></span></li>`).join('')}</ol>
+        ${items.length ? '' : '<p class="muted">No skills yet.</p>'}
+        <div class="rb-add"><input id="rb-new" list="rb-skills" placeholder="Pick a skill from the library, or type a new one" autocomplete="off"><datalist id="rb-skills">${lib.map(k => `<option value="${esc(k.name)}">Group ${groupOf(k)}</option>`).join('')}</datalist><button type="button" class="btn secondary" id="rb-addbtn">Add skill</button></div>
+        <p class="muted">A skill that is not in the library needs its group (A, B or C) and whether it is a catch, transition or hold.</p>`;
+    };
+    const load = () => {
+      const sid = sel.value, app = $('#rtype').value;
+      lib = skills.filter(k => k.apparatus === app);
+      if (!sid) { items = []; $('#rb').innerHTML = '<p class="muted">Choose a student.</p>'; $('#rphoto').replaceChildren(); return; }
+      const r = list.find(x => x.student_id === sid && x.apparatus === app);
+      items = (r?.content || '').split('\n').map(l => l.trim()).filter(Boolean).map(l => parseLine(l, lib));
+      draw();
+      $('#rphoto').replaceChildren(mfuPhotoBlock(r?.photo_url, { alt: 'Routine photo', route: 'photo?kind=routine&id=' + encodeURIComponent(sid + '--' + app) }));
+    };
+    const add = () => {
+      const v = $('#rb-new').value.trim(); if (!v) return;
+      items.push(parseLine(v, lib)); draw(); $('#rb-new').focus();
+    };
+    $('#rb').onclick = e => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.id === 'rb-addbtn') return add();
+      if (b.dataset.rm) items.splice(+b.dataset.rm, 1);
+      else if (b.dataset.mv) { const [k, d] = b.dataset.mv.split('|').map(Number); [items[k], items[k + d]] = [items[k + d], items[k]]; }
+      else return;
+      draw();
+    };
+    $('#rb').onchange = e => { const t = e.target; if (t.dataset.g) items[+t.dataset.g].group = t.value; else if (t.dataset.kind) items[+t.dataset.kind].kind = t.value; else return; t.closest('li').classList.toggle('rb-missing', !items[+(t.dataset.g ?? t.dataset.kind)].group || !items[+(t.dataset.g ?? t.dataset.kind)].kind); };
+    $('#rb').onkeydown = e => { if (e.target.id === 'rb-new' && e.key === 'Enter') { e.preventDefault(); add(); } };
+    sel.onchange = load; $('#rtype').onchange = load;
+    $('#save-routine').onclick = async () => {
+      const sid = sel.value; if (!sid) return toast('Choose a student');
+      const missing = items.filter(i => !i.skill && (!i.group || !i.kind));
+      if (missing.length) { draw(); return toast('Set the group and type for: ' + missing.map(i => i.name).join(', ')); }
+      const app = $('#rtype').value, old = list.find(x => x.student_id === sid && x.apparatus === app), content = items.map(lineOf).join('\n');
+      try {
+        const res = await api('routines' + (old ? '/' + old.id : ''), { method: old ? 'PUT' : 'POST', body: JSON.stringify({ student_id: sid, apparatus: app, content }) });
+        if (old) old.content = content; else list.push({ id: res.id, student_id: sid, apparatus: app, content });
+        toast('Routine saved');
+      } catch (err) { toast(err.message); }
+    };
   };
 
   const _timers = PAGES.timers;
@@ -86,11 +145,12 @@
       const sid = sel.value, app = $('#rs-app').value, r = routineList.find(x => x.student_id === sid && x.apparatus === app);
       const lines = (r?.content || '').split('\n').map(l => l.trim()).filter(Boolean), lib = skills.filter(s => s.apparatus === app);
       counts = {};
-      items = lines.map(line => { const s = matchSkill(line, lib), text = line.replace(/^\s*(\d+[.)]|[-*•])\s*/, ''); return { text, skill: s?.name, group: s ? groupOf(s) : 'A', mark: '' }; });
+      // Library skill or tagged custom skill first; old free-text lines fall back to the closest library name.
+      items = lines.map(line => { const p = parseLine(line, lib), s = p.skill || (p.group ? null : matchSkill(line, lib)); return { text: p.name + (p.kind ? ' · ' + p.kind : ''), skill: s?.name, tagged: !!p.kind, group: p.group || (s ? groupOf(s) : 'A'), mark: '' }; });
       if (!sid) return $('#rs-body').innerHTML = '<p class="muted">Pick a student to see their routine.</p>';
       if (!lines.length) return $('#rs-body').innerHTML = `<p class="muted">No ${app} routine written for this student yet. Add it on the Routines page.</p>`;
       $('#rs-body').innerHTML = `<p class="muted">Tap ✓ done, ½ halfway or ✕ skipped as they go. The A/B/C group comes from the skill library; tap another to change it for this run.</p>
-        <ol class="rs-list" id="rs-list">${items.map((i, k) => `<li><span class="rs-name">${esc(i.text)}${i.skill ? '' : ' <small class="muted">· not in library</small>'}</span>
+        <ol class="rs-list" id="rs-list">${items.map((i, k) => `<li><span class="rs-name">${esc(i.text)}${i.skill || i.tagged ? '' : ' <small class="muted">· not in library</small>'}</span>
           <span class="rs-groups">${['A', 'B', 'C'].map(g => `<button type="button" class="rs-g" data-g="${g}" data-k="${k}" aria-label="Group ${g}">${g}</button>`).join('')}</span>
           <span class="rs-marks"><button type="button" class="rs-m full" data-m="full" data-k="${k}" aria-label="Done">✓</button><button type="button" class="rs-m half" data-m="half" data-k="${k}" aria-label="Halfway">½</button><button type="button" class="rs-m skip" data-m="skip" data-k="${k}" aria-label="Skipped">✕</button></span></li>`).join('')}</ol>
         <h4>Deductions</h4><div class="rs-deduct" id="rs-deduct"></div>

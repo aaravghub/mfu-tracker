@@ -990,3 +990,9 @@ body:has(.form-sheet,.modal-bg) #install-bar{display:none}
 .rs-total b{font-size:2rem}
 @media (max-width:640px){.rs-list li{grid-template-columns:1fr auto;}.rs-name{grid-column:1/-1}}
 .rs-time{display:flex;align-items:center;gap:8px;max-width:340px}.rs-time input{width:80px}
+/* routine builder */
+.rb-list li.rb-missing{border-color:#c8473c;background:color-mix(in srgb,#c8473c 7%,transparent)}
+.rb-tag{display:flex;gap:6px}
+.rb-tag select{min-height:40px}
+.rb-add{display:flex;gap:8px;margin-top:8px}
+.rb-add input{flex:1;min-height:40px}
