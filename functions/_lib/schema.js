@@ -99,7 +99,9 @@ const COLUMNS = [
   ['students', 'tour_done', 'INTEGER DEFAULT 0'],
   ['announcements', 'demo_id', 'TEXT'],
   ['parents', 'digest_week', 'TEXT'],
-  ['parents', 'digest_off', 'INTEGER DEFAULT 0']
+  ['parents', 'digest_off', 'INTEGER DEFAULT 0'],
+  // Routine scoring: A, B or C element group. Empty = worked out from the skill's level.
+  ['skills', 'difficulty', 'TEXT']
 ];
 
 // D1 bills every row a query scans. These let lookups by student, date or coach read only the matching rows.
@@ -138,7 +140,7 @@ const INDEXES = [
 ];
 
 // Bump when STATEMENTS, COLUMNS or INDEXES change. A cold start then costs one read instead of ~90 queries.
-const SCHEMA_VERSION = '2026-11-16.1';
+const SCHEMA_VERSION = '2026-12-14.1';
 
 // The original sessions table only allowed admin and parent roles. Rebuild it once so coach sessions fit, keeping everyone signed in.
 async function upgradeSessions(env) {
