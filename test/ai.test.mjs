@@ -136,3 +136,13 @@ test('one chat reply splits into notes, attendance and tasks, keeping only real 
   assert.ok(r.unclear.some(u => /no student/.test(u)));                    // the made-up kid is reported, not marked
   assert.deepEqual(r.tasks, [{ type: 'announcement', title: 'No class Monday', body: '' }]);
 });
+
+test('a skill on both apparatus means pole unless the coach says rope', async () => {
+  const { validate } = await import('../functions/_lib/ai.js');
+  const skills = [{ id: 'r', apparatus: 'rope', name: 'Angsafa' }, { id: 'pg', apparatus: 'pole', name: 'Angsafa', general: 1 }, { id: 'p', apparatus: 'pole', name: 'Angasafa Pole' }, { id: 'v', apparatus: 'rope', name: 'Vadi' }];
+  const ctx = { students: [{ id: 's1' }], skills, metrics: [] };
+  const one = (skill, heard) => validate({ actions: [{ type: 'skill', student: 's1', skill, status: 'learning', heard }] }, ctx).actions[0].skill;
+  assert.equal(one('r', 'Riya got angsafa'), 'p');
+  assert.equal(one('r', 'Riya got rope angsafa'), 'r');
+  assert.equal(one('v', 'Riya vadi'), 'v');
+});

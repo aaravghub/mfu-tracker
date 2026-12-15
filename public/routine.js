@@ -37,7 +37,8 @@
   // "3. Dronasan (left)" -> the library skill it names, if any: exact name first, then the longest name it contains.
   const norm = t => t.toLowerCase().replace(/^\s*(\d+[.)]|[-*•])\s*/, '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
   // A routine line is a library skill's name, or a custom skill tagged "Name [B, catch]".
-  const TAG = /\s*\[([ABC])\s*,\s*(catch|transition|hold)\]\s*$/i, KINDS = ['catch', 'transition', 'hold'];
+  // Types follow the MFI groups of exercise (mounts, hold parts, acrobatic elements, catches, dismounts), plus transitions.
+  const KINDS = ['mount', 'hold', 'transition', 'acrobatic', 'catch', 'dismount'], TAG = new RegExp(`\\s*\\[([ABC])\\s*,\\s*(${KINDS.join('|')})\\]\\s*$`, 'i');
   function parseLine(line, lib) {
     const text = line.replace(/^\s*(\d+[.)]|[-*•])\s*/, ''), t = text.match(TAG), name = (t ? text.slice(0, t.index) : text).trim();
     const skill = lib.find(k => norm(k.name) === norm(name));
@@ -78,7 +79,7 @@
     const draw = () => {
       $('#rb').innerHTML = `<ol class="rs-list rb-list">${items.map((i, k) => `<li class="${!i.skill && (!i.group || !i.kind) ? 'rb-missing' : ''}"><span class="rs-name">${esc(i.name)}${i.skill ? ` <small class="muted">· library · Group ${groupOf(i.skill)}</small>` : ''}</span>
           ${i.skill ? '<span></span>' : `<span class="rb-tag"><select data-g="${k}" aria-label="Group for ${esc(i.name)}"><option value="">Group?</option>${['A', 'B', 'C'].map(g => `<option ${i.group === g ? 'selected' : ''}>${g}</option>`).join('')}</select><select data-kind="${k}" aria-label="Type for ${esc(i.name)}"><option value="">Type?</option>${KINDS.map(t => `<option value="${t}" ${i.kind === t ? 'selected' : ''}>${t[0].toUpperCase() + t.slice(1)}</option>`).join('')}</select></span>`}
-          <span class="rs-marks"><button type="button" class="icon-btn" data-mv="${k}|-1" ${k ? '' : 'disabled'} aria-label="Move up">↑</button><button type="button" class="icon-btn" data-mv="${k}|1" ${k < items.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button type="button" class="icon-btn" data-rm="${k}" aria-label="Remove">✕</button></span></li>`).join('')}</ol>
+          <span class="rs-marks">${i.skill ? '' : `<button type="button" class="btn secondary small" data-lib="${k}">Add to library</button>`}<button type="button" class="icon-btn" data-mv="${k}|-1" ${k ? '' : 'disabled'} aria-label="Move up">↑</button><button type="button" class="icon-btn" data-mv="${k}|1" ${k < items.length - 1 ? '' : 'disabled'} aria-label="Move down">↓</button><button type="button" class="icon-btn" data-rm="${k}" aria-label="Remove">✕</button></span></li>`).join('')}</ol>
         ${items.length ? '' : '<p class="muted">No skills yet.</p>'}
         <div class="rb-add"><input id="rb-new" list="rb-skills" placeholder="Pick a skill from the library, or type a new one" autocomplete="off"><datalist id="rb-skills">${lib.map(k => `<option value="${esc(k.name)}">Group ${groupOf(k)}</option>`).join('')}</datalist><button type="button" class="btn secondary" id="rb-addbtn">Add skill</button></div>
         <p class="muted">A skill that is not in the library needs its group (A, B or C) and whether it is a catch, transition or hold.</p>`;
@@ -92,6 +93,12 @@
       draw();
       $('#rphoto').replaceChildren(mfuPhotoBlock(r?.photo_url, { alt: 'Routine photo', route: 'photo?kind=routine&id=' + encodeURIComponent(sid + '--' + app) }));
     };
+    // A routine's own skill joins the library as a general skill (no level), keeping its group and type.
+    const addToLibrary = async i => {
+      if (!i.group || !i.kind) return toast('Set the group and type for ' + i.name + ' first');
+      const body = { apparatus: $('#rtype').value, name: i.name, level: 1, general: 1, difficulty: i.group, description: 'Added from a routine · ' + i.kind[0].toUpperCase() + i.kind.slice(1) };
+      try { const r = await api('skills', { method: 'POST', body: JSON.stringify(body) }); i.skill = { id: r.id, ...body }; skills.push(i.skill); lib.push(i.skill); toast(i.name + ' added to the skill library'); draw(); } catch (err) { toast(err.message); }
+    };
     const add = () => {
       const v = $('#rb-new').value.trim(); if (!v) return;
       items.push(parseLine(v, lib)); draw(); $('#rb-new').focus();
@@ -99,6 +106,7 @@
     $('#rb').onclick = e => {
       const b = e.target.closest('button'); if (!b) return;
       if (b.id === 'rb-addbtn') return add();
+      if (b.dataset.lib) return addToLibrary(items[+b.dataset.lib]);
       if (b.dataset.rm) items.splice(+b.dataset.rm, 1);
       else if (b.dataset.mv) { const [k, d] = b.dataset.mv.split('|').map(Number); [items[k], items[k + d]] = [items[k + d], items[k]]; }
       else return;

@@ -107,14 +107,21 @@ export function expandActions(raw, { student, skill, batch, rosters }) {
   return { ...raw, actions };
 }
 
+// Same skill on pole and rope, however it is spelled ("Angsafa", "Angasafa Pole"): drop pole/rope, non-letters and every "a".
+export const skillKey = n => String(n || '').toLowerCase().replace(/\b(pole|rope)\b/g, '').replace(/[^a-z]/g, '').replace(/a/g, '');
+
 // Keeps only actions that point at real students, skills and metrics with sane values. Everything else becomes a note to the coach.
 export function validate(raw, { students, skills, metrics }) {
   const S = new Map(students.map(s => [s.id, s])), K = new Map(skills.map(s => [s.id, s])), M = new Set(metrics);
+  // A skill named without "rope" is the pole one when the pole has it too (curriculum skills before general ones).
+  const pole = new Map();
+  for (const k of [...skills].sort((x, y) => (x.general || 0) - (y.general || 0))) if (k.apparatus === 'pole' && k.name && !pole.has(skillKey(k.name))) pole.set(skillKey(k.name), k.id);
+  const toPole = (id, heard) => { const k = K.get(id); return k?.apparatus === 'rope' && k.name && !/\brope\b/i.test(heard) ? pole.get(skillKey(k.name)) || id : id; };
   const actions = [], unclear = (Array.isArray(raw?.unclear) ? raw.unclear : []).map(String).slice(0, 20);
   for (const a of Array.isArray(raw?.actions) ? raw.actions.slice(0, 200) : []) {
     const heard = String(a?.heard || '').slice(0, 300), who = S.get(a?.student);
     if (!who) { unclear.push(`No student matched${heard ? ` in “${heard}”` : ''}.`); continue; }
-    if (a.type === 'skill' && K.has(a.skill) && STATUSES.has(a.status)) actions.push({ type: 'skill', student: who.id, skill: a.skill, status: a.status, heard });
+    if (a.type === 'skill' && K.has(a.skill) && STATUSES.has(a.status)) actions.push({ type: 'skill', student: who.id, skill: toPole(a.skill, heard), status: a.status, heard });
     else if (a.type === 'count' && M.has(a.metric) && Number.isFinite(+a.value) && +a.value >= 0 && +a.value <= 1000) actions.push({ type: 'count', student: who.id, metric: a.metric, value: Math.round(+a.value * 10) / 10, heard });
     else if (a.type === 'note' && (a.worked_on || a.next_steps)) actions.push({ type: 'note', student: who.id, worked_on: String(a.worked_on || '').slice(0, 2000), next_steps: String(a.next_steps || '').slice(0, 2000), heard });
     else unclear.push(`Couldn't use “${heard || a?.type || 'an item'}”: the skill, test or value didn't match.`);
@@ -136,7 +143,7 @@ export function validateAttendance(raw, { students, coaches }) {
   return { rest: ATT.has(raw?.rest) ? raw.rest : null, marks, unclear };
 }
 
-const NAMES = `Names and skill names are often misspelled or misheard by speech recognition (for example "lower bagli tedhi" for "Ulti Bagli Tedhi", "das rang" for "Dasrang", "sadi adi" for "Sadhi Adhi"). Match each one to the closest name in the data by sound and spelling. When the coach names a batch or center, or the conversation is about one, match people to its kids first: if only one of them is close, it is that kid, without asking. Ask only when two kids fit equally well.`;
+const NAMES = `Names and skill names are often misspelled or misheard by speech recognition (for example "lower bagli tedhi" for "Ulti Bagli Tedhi", "das rang" for "Dasrang", "sadi adi" for "Sadhi Adhi"). Match each one to the closest name in the data by sound and spelling. When the coach names a batch or center, or the conversation is about one, match people to its kids first: if only one of them is close, it is that kid, without asking. Ask only when two kids fit equally well. A skill named on both pole and rope means the pole skill unless the coach says rope.`;
 
 // One assistant for everything: questions, class notes, attendance, announcements and demo practices, with follow-ups.
 const CHAT_PROMPT = `You are the assistant inside MFU Tracker, used by Mallakhamb coaches. You are talking with one coach. Earlier messages are the conversation so far, so follow-ups ("who else?", "what about rope?", "mark them present too") refer to it.
